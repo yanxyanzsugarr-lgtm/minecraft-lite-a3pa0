@@ -1,0 +1,250 @@
+name: Minecraft Lite VM
+
+on:
+  workflow_dispatch:
+    inputs:
+      username:
+        description: "Nama pemain Minecraft (mode offline)"
+        default: "Player"
+      remote_port:
+        description: "Port RDP publik (isi angka, atau 'auto' untuk cari otomatis)"
+        default: "auto"
+
+jobs:
+  minecraft:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      MC_VERSION: "1.20.1"
+      FRP_VERSION: "0.71.0"
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      FRP_SERVER: ${{ secrets.FRP_SERVER }}
+      FRP_PORT: ${{ secrets.FRP_PORT }}
+      FRP_TOKEN: ${{ secrets.FRP_TOKEN }}
+      FRP_PUBLIC_HOST: ${{ secrets.FRP_PUBLIC_HOST }}
+      GITHUB_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Debloat habis-habisan
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true -DisableBlockAtFirstSeen $true -MAPSReporting 0 -SubmitSamplesConsent 2 -ErrorAction SilentlyContinue
+
+          $svc = 'wuauserv','UsoSvc','BITS','DoSvc','WSearch','SysMain','DiagTrack','dmwappushservice',
+                 'WerSvc','PcaSvc','DPS','WdiServiceHost','WdiSystemHost','Spooler','Fax','MapsBroker',
+                 'lfsvc','RetailDemo','XblAuthManager','XblGameSave','TabletInputService','defragsvc'
+          foreach ($s in $svc) {
+            Stop-Service $s -Force -ErrorAction SilentlyContinue
+            Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
+          }
+
+          $paths = '\Microsoft\Windows\Defrag\','\Microsoft\Windows\UpdateOrchestrator\','\Microsoft\Windows\WindowsUpdate\',
+                   '\Microsoft\Windows\Application Experience\','\Microsoft\Windows\Customer Experience Improvement Program\',
+                   '\Microsoft\Windows\DiskDiagnostic\','\Microsoft\Windows\Windows Defender\','\Microsoft\Windows\Servicing\',
+                   '\Microsoft\Windows\Maintenance\','\Microsoft\Windows\Windows Error Reporting\','\Microsoft\Windows\Server Manager\'
+          foreach ($p in $paths) {
+            Get-ScheduledTask -TaskPath $p -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+          }
+
+          powercfg /hibernate off
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change standby-timeout-ac 0
+
+          Get-Process MicrosoftEdgeUpdate,OneDrive,ServerManager -ErrorAction SilentlyContinue | Stop-Process -Force
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Siapkan folder, user, dan RDP
+        run: |
+          New-Item -ItemType Directory -Force C:\mc\data\mods | Out-Null
+          icacls C:\mc /grant "Users:(OI)(CI)M" /T | Out-Null
+
+          $rdpPass = $env:RDP_PASSWORD
+          if ([string]::IsNullOrWhiteSpace($rdpPass)) {
+            $rdpPass = "ThyoMc@2026!"
+            Write-Host "⚠️ Secrets RDP_PASSWORD kosong, memakai password sementara: $rdpPass"
+          }
+
+          $pw = ConvertTo-SecureString $rdpPass -AsPlainText -Force
+          New-LocalUser -Name player -Password $pw -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member player
+
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+          net accounts /lockoutthreshold:0 | Out-Null
+
+      - name: Mesa llvmpipe (OpenGL software) di folder Java
+        run: |
+          $h = @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
+          $rel = Invoke-RestMethod https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest -Headers $h
+          $asset = $rel.assets | Where-Object { $_.name -like 'mesa3d-*-release-msvc.7z' } | Select-Object -First 1
+          Invoke-WebRequest $asset.browser_download_url -OutFile C:\mc\mesa.7z
+          & "C:\Program Files\7-Zip\7z.exe" x C:\mc\mesa.7z -oC:\mc\mesa -y | Out-Null
+
+          $jbin = Join-Path $env:JAVA_HOME 'bin'
+          foreach ($f in 'opengl32.dll','libgallium_wgl.dll','libglapi.dll') {
+            Copy-Item "C:\mc\mesa\x64\$f" $jbin -Force -ErrorAction SilentlyContinue
+          }
+
+          $m = 'Machine'
+          [Environment]::SetEnvironmentVariable('MC_JAVA', "$jbin\java.exe", $m)
+          [Environment]::SetEnvironmentVariable('MC_PY', (Get-Command python).Source, $m)
+          [Environment]::SetEnvironmentVariable('MC_USER', '${{ inputs.username }}', $m)
+          [Environment]::SetEnvironmentVariable('GALLIUM_DRIVER', 'llvmpipe', $m)
+          [Environment]::SetEnvironmentVariable('MESA_GL_VERSION_OVERRIDE', '4.5', $m)
+          [Environment]::SetEnvironmentVariable('MESA_GLSL_VERSION_OVERRIDE', '450', $m)
+          [Environment]::SetEnvironmentVariable('LP_NUM_THREADS', '3', $m)
+
+      - name: Minecraft + Fabric + mod performa + setelan paling ringan
+        run: |
+          python -m pip install portablemc
+
+          function Get-Mod($slug) {
+            $g = [uri]::EscapeDataString("[`"$env:MC_VERSION`"]")
+            $l = [uri]::EscapeDataString('["fabric"]')
+            $url = "https://api.modrinth.com/v2/project/$slug/version?game_versions=$g&loaders=$l"
+            $v = (Invoke-RestMethod $url -UserAgent 'minecraft-lite-vm')[0]
+            $f = $v.files | Where-Object { $_.primary } | Select-Object -First 1
+            Invoke-WebRequest $f.url -OutFile "C:\mc\data\mods\$($f.filename)" -UserAgent 'minecraft-lite-vm'
+          }
+          'sodium','lithium','ferrite-core' | ForEach-Object { Get-Mod $_ }
+
+          @'
+          renderDistance:3
+          simulationDistance:5
+          particles:2
+          graphicsMode:0
+          ao:false
+          renderClouds:"false"
+          biomeBlendRadius:0
+          entityShadows:false
+          mipmapLevels:0
+          maxFps:260
+          fullscreen:true
+          onboardAccessibility:false
+          '@ | Set-Content C:\mc\data\options.txt
+
+          python -m portablemc --main-dir C:\mc\data start "fabric:$env:MC_VERSION" --dry
+
+      - name: Script shell (menggantikan explorer)
+        run: |
+          @'
+          if (Test-Path C:\mc\nokiosk) { Start-Process powershell.exe -Wait; exit }
+          while ($true) {
+            & $env:MC_PY -m portablemc --main-dir C:\mc\data start "fabric:1.20.1" --username $env:MC_USER --jvm $env:MC_JAVA --jvm-arg=-Xmx2G --jvm-arg=-Xms1G --jvm-arg=-XX:+UseG1GC *>> C:\mc\mc.log
+            Start-Sleep 5
+          }
+          '@ | Set-Content C:\mc\shell.ps1
+
+          $cmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\mc\shell.ps1'
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' Shell $cmd
+
+      - name: Tunnel FRP ThyoCloud ke RDP
+        run: |
+          $frpServer = if ([string]::IsNullOrWhiteSpace($env:FRP_SERVER)) { "frp.freefrp.net" } else { $env:FRP_SERVER }
+          $frpPort   = if ([string]::IsNullOrWhiteSpace($env:FRP_PORT)) { "7000" } else { $env:FRP_PORT }
+          $frpToken  = if ([string]::IsNullOrWhiteSpace($env:FRP_TOKEN)) { "freefrp.net" } else { $env:FRP_TOKEN }
+          $pubHost   = if ([string]::IsNullOrWhiteSpace($env:FRP_PUBLIC_HOST)) { "windows.thyo.cloud" } else { $env:FRP_PUBLIC_HOST }
+          $frpVer    = $env:FRP_VERSION
+
+          $frpDir = "C:\frp"
+          New-Item -ItemType Directory -Path $frpDir -Force | Out-Null
+          try { Add-MpPreference -ExclusionPath $frpDir -ErrorAction SilentlyContinue } catch {}
+
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $frpZip = "$frpDir\frp.zip"
+          Invoke-WebRequest -Uri "https://github.com/fatedier/frp/releases/download/v$frpVer/frp_$($frpVer)_windows_amd64.zip" -OutFile $frpZip -UseBasicParsing
+          Expand-Archive -Path $frpZip -DestinationPath $frpDir -Force
+          $frpExe = "$frpDir\frp_$($frpVer)_windows_amd64\frpc.exe"
+
+          # Pilih port otomatis di 41500..41999 (menghindari bentrok slot 41000..41499 ThyoPanel)
+          $reqPort = '${{ inputs.remote_port }}'.Trim()
+          $candidates = @()
+          if ($reqPort -match '^\d+$') {
+            $candidates += [int]$reqPort
+          } else {
+            1..15 | ForEach-Object { $candidates += (Get-Random -Minimum 41500 -Maximum 42000) }
+          }
+
+          $frpOk = $false
+          $activePort = 0
+          $frpProc = $null
+
+          foreach ($rp in $candidates) {
+            $proxyName = "mc-lite-$rp-$(Get-Random -Minimum 1000 -Maximum 9999)"
+            $frpToml = @"
+          serverAddr = "$frpServer"
+          serverPort = $frpPort
+
+          [auth]
+          method = "token"
+          token = "$frpToken"
+
+          [[proxies]]
+          name = "$proxyName"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 3389
+          remotePort = $rp
+          "@
+            Set-Content -Path "$frpDir\frpc.toml" -Value $frpToml -Encoding ascii
+
+            $frpLog = "$frpDir\frpc.log"
+            $frpErr = "$frpDir\frpc.err"
+            Remove-Item $frpLog, $frpErr -Force -ErrorAction SilentlyContinue
+            $frpProc = Start-Process -FilePath $frpExe -ArgumentList "-c", "$frpDir\frpc.toml" -PassThru -WindowStyle Hidden -RedirectStandardOutput $frpLog -RedirectStandardError $frpErr
+
+            for ($i = 0; $i -lt 15; $i++) {
+              Start-Sleep -Seconds 2
+              $logText = Get-Content $frpLog -Raw -ErrorAction SilentlyContinue
+              if ($logText -match "start proxy success") {
+                $frpOk = $true
+                $activePort = $rp
+                break
+              }
+              if ($frpProc.HasExited) { break }
+            }
+
+            if ($frpOk) { break }
+            if ($frpProc -and -not $frpProc.HasExited) { Stop-Process -Id $frpProc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+          # Bersihkan file config/log setelah terhubung
+          Remove-Item -Path "$frpZip" -Force -ErrorAction SilentlyContinue
+
+          if (-not $frpOk) {
+            Write-Host "❌ Tunnel FRP gagal terbuka (semua port uji coba sibuk/ditolak)."
+            exit 1
+          }
+
+          $frpExe | Out-File -FilePath "$frpDir\exe.txt" -Encoding ascii
+          Write-Host "=============================="
+          Write-Host "RDP  : ${pubHost}:${activePort}"
+          Write-Host "User : player"
+          Write-Host "=============================="
+
+      - name: Jaga VM tetap hidup
+        run: |
+          $exe = (Get-Content C:\frp\exe.txt -ErrorAction Stop).Trim()
+          $n = 0
+          while ($true) {
+            if (-not (Get-Process -Name frpc -ErrorAction SilentlyContinue)) {
+              Write-Host "frpc tidak berjalan, menjalankan ulang..."
+              Start-Process -FilePath $exe -ArgumentList "-c", "C:\frp\frpc.toml" -WindowStyle Hidden
+            }
+            $n++
+            if ($n % 20 -eq 0) { Write-Host "VM masih hidup ($([int]($n / 2)) menit)" }
+            Start-Sleep -Seconds 30
+          }
